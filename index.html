@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Survival</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: Arial, sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; image-rendering: pixelated; }
+  #hud { position: fixed; top: 10px; left: 10px; background: rgba(0,0,0,0.55); padding: 10px 14px; border-radius: 6px; font-size: 14px; line-height: 1.6; pointer-events: none; }
+  #help { position: fixed; bottom: 10px; left: 10px; background: rgba(0,0,0,0.55); padding: 8px 12px; border-radius: 6px; font-size: 13px; pointer-events: none; }
+  #overlay { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,0.75); flex-direction: column; text-align: center; }
+  #overlay h1 { font-size: 48px; margin: 0 0 10px; }
+  #overlay p { font-size: 18px; margin: 6px 0 18px; }
+  #overlay button { font-size: 18px; padding: 10px 26px; cursor: pointer; border: none; border-radius: 6px; background: #4caf50; color: #fff; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud"></div>
+<div id="help">WASD / arrows: move &nbsp;|&nbsp; Space / click: gather &nbsp;|&nbsp; C: craft campfire (needs 3 wood, 2 stone) &nbsp;|&nbsp; E: eat berries &nbsp;|&nbsp; R: restart</div>
+<div id="overlay">
+  <h1 id="ovTitle">You died</h1>
+  <p id="ovText"></p>
+  <button id="ovBtn">Play again</button>
+</div>
+
+<script>
+(() => {
+  const TILE = 32;
+  const MAP_W = 80, MAP_H = 80;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const hud = document.getElementById('hud');
+  const overlay = document.getElementById('overlay');
+  const ovTitle = document.getElementById('ovTitle');
+  const ovText = document.getElementById('ovText');
+  const ovBtn = document.getElementById('ovBtn');
+
+  let W = 0, H = 0;
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    ctx.imageSmoothingEnabled = false;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- Seeded random + map generation ----------
+  let seed = 1;
+  function rnd() {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  }
+
+  // Tile types: 0 grass, 1 water, 2 sand, 3 tree, 4 rock, 5 berry bush
+  let map, resources;
+  function generateWorld() {
+    seed = (Date.now() & 0xffffffff) || 1;
+    map = [];
+    resources = [];
+    const cx = MAP_W / 2, cy = MAP_H / 2;
+    for (let y = 0; y < MAP_H; y++) {
+      map.push([]);
+      for (let x = 0; x < MAP_W; x++) {
+        const dx = (x - cx) / cx, dy = (y - cy) / cy;
+        const d = Math.sqrt(dx * dx + dy * dy);
+        let t = 0;
+        const n = rnd();
+        if (d > 0.92) t = 1;                 // ocean edge
+        else if (d > 0.8) t = 2;             // beach
+        else {
+          if (n < 0.06) t = 3;               // tree
+          else if (n < 0.075) t = 4;         // rock
+          else if (n < 0.082) t = 5;         // berry bush
+          else t = 0;
+        }
+        map[y].push(t);
+      }
+    }
+    // Clear a spawn area around the middle
+    for (let y = cy - 3; y <= cy + 3; y++)
+      for (let x = cx - 3; x <= cx + 3; x++)
+        if (map[y | 0] && map[y | 0][x | 0] >= 3) map[y | 0][x | 0] = 0;
+    // Resource health per tile
+    resources = map.map(row => row.map(t => t === 3 ? 3 : t === 4 ? 4 : t === 5 ? 2 : 0));
+  }
+
+  // ---------- Game state ----------
+  const state = {};
+  function resetState() {
+    state.px = MAP_W / 2 * TILE + TILE / 2;
+    state.py = MAP_H / 2 * TILE + TILE / 2;
+    state.speed = 110;
+    state.health = 100;
+    state.hunger = 100;
+    state.thirst = 100;
+    state.inv = { wood: 0, stone: 0, berries: 0 };
+    state.campfires = [];
+    state.time = 0;              // seconds since start, one day = 240 seconds
+    state.dead = false;
+    state.msg = '';
+    state.msgTime = 0;
+    state.gatherCooldown = 0;
+    state.keys = {};
+    state.mouseDown = false;
+    state.particles = [];
+    generateWorld();
+  }
+
+  const DAY_LENGTH = 240;
+  function isNight() {
+    const phase = (state.time % DAY_LENGTH) / DAY_LENGTH;
+    return phase > 0.6;
+  }
+
+  function say(text) {
+    state.msg = text;
+    state.msgTime = 2.5;
+  }
+
+  // ---------- Actions ----------
+  function tileAt(x, y) {
+    const tx = Math.floor(x / TILE), ty = Math.floor(y / TILE);
+    if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H) return -1;
+    return map[ty][tx];
+  }
+
+  function playerTile() {
+    return { tx: Math.floor(state.px / TILE), ty: Math.floor(state.py / TILE) };
+  }
+
+  function gather() {
+    if (state.gatherCooldown > 0 || state.dead) return;
+    const { tx, ty } = playerTile();
+    // Look at the tile the player is facing (nearest resource within 1 tile)
+    let target = null;
+    for (let dy = -1; dy <= 1 && !target; dy++)
+      for (let dx = -1; dx <= 1 && !target; dx++) {
+        const x = tx + dx, y = ty + dy;
+        if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) continue;
+        if (map[y][x] >= 3) target = { x, y };
+      }
+    if (!target) return;
+    state.gatherCooldown = 0.35;
+    const t = map[target.y][target.x];
+    resources[target.y][target.x]--;
+    spawnParticles(target.x * TILE + TILE / 2, target.y * TILE + TILE / 2, t === 4 ? '#aaa' : t === 3 ? '#3a7d2c' : '#c33');
+    if (t === 3) {
+      state.inv.wood++;
+      if (resources[target.y][target.x] <= 0) map[target.y][target.x] = 0;
+    } else if (t === 4) {
+      state.inv.stone++;
+      if (resources[target.y][target.x] <= 0) map[target.y][target.x] = 0;
+    } else if (t === 5) {
+      state.inv.berries++;
+      if (resources[target.y][target.x] <= 0) {
+        map[target.y][target.x] = 0;
+      }
+    }
+  }
+
+  function craftCampfire() {
+    if (state.inv.wood < 3 || state.inv.stone < 2) {
+      say('Need 3 wood and 2 stone for a campfire.');
+      return;
+    }
+    state.inv.wood -= 3;
+    state.inv.stone -= 2;
+    state.campfires.push({ x: state.px, y: state.py, life: 60 });
+    say('Campfire built. Stay near it to warm up.');
+  }
+
+  function eat() {
+    if (state.inv.berries <= 0) { say('No berries.'); return; }
+    state.inv.berries--;
+    state.hunger = Math.min(100, state.hunger + 25);
+    say('Ate a berry. +25 hunger.');
+  }
+
+  function spawnParticles(x, y, color) {
+    for (let i = 0; i < 6; i++) {
+      state.particles.push({
+        x, y,
+        vx: (Math.random() - 0.5) * 80,
+        vy: (Math.random() - 0.5) * 80 - 20,
+        life: 0.5,
+        color
+      });
+    }
+  }
+
+  // ---------- Input ----------
+  window.addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    state.keys[k] = true;
+    if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k)) e.preventDefault();
+    if (k === ' ') gather();
+    if (k === 'c') craftCampfire();
+    if (k === 'e') eat();
+    if (k === 'r') resetState();
+  });
+  window.addEventListener('keyup', e => { state.keys[e.key.toLowerCase()] = false; });
+  canvas.addEventListener('mousedown', () => { state.mouseDown = true; gather(); });
+  window.addEventListener('mouseup', () => { state.mouseDown = false; });
+  ovBtn.addEventListener('click', () => { overlay.style.display = 'none'; resetState(); });
+
+  // ---------- Update ----------
+  function update(dt) {
+    if (state.dead) return;
+    state.time += dt;
+    if (state.msgTime > 0) state.msgTime -= dt;
+    if (state.gatherCooldown > 0) state.gatherCooldown -= dt;
+
+    // Movement
+    let mx = 0, my = 0;
+    if (state.keys['a'] || state.keys['arrowleft']) mx -= 1;
+    if (state.keys['d'] || state.keys['arrowright']) mx += 1;
+    if (state.keys['w'] || state.keys['arrowup']) my -= 1;
+    if (state.keys['s'] || state.keys['arrowdown']) my += 1;
+    if (mx && my) { mx *= Math.SQRT1_2; my *= Math.SQRT1_2; }
+
+    const nx = state.px + mx * state.speed * dt;
+    const ny = state.py + my * state.speed * dt;
+    // Collide with water and resources (trees/rocks/bushes block movement)
+    if (canWalk(nx, state.py)) state.px = nx;
+    if (canWalk(state.px, ny)) state.py = ny;
+
+    // Survival stats
+    state.hunger -= 0.9 * dt;
+    state.thirst -= 1.3 * dt;
+    const nearFire = state.campfires.some(f => Math.hypot(f.x - state.px, f.y - state.py) < 90);
+    if (state.hunger <= 0 || state.thirst <= 0) state.health -= 3 * dt;
+    else state.health = Math.min(100, state.health + 1.5 * dt);
+    if (isNight() && !nearFire) state.health -= 1.2 * dt;
+
+    // Thirst is restored by standing next to water
+    const { tx, ty } = playerTile();
+    for (let dy = -1; dy <= 1; dy++)
+      for (let dx = -1; dx <= 1; dx++) {
+        const x = tx + dx, y = ty + dy;
+        if (x >= 0 && y >= 0 && x < MAP_W && y < MAP_H && map[y][x] === 1) {
+          state.thirst = Math.min(100, state.thirst + 20 * dt);
+        }
+      }
+
+    state.hunger = Math.max(0, Math.min(100, state.hunger));
+    state.thirst = Math.max(0, Math.min(100, state.thirst));
+
+    // Campfires burn out
+    state.campfires.forEach(f => f.life -= dt);
+    state.campfires = state.campfires.filter(f => f.life > 0);
+
+    // Particles
+    state.particles.forEach(p => {
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.vy += 200 * dt;
+      p.life -= dt;
+    });
+    state.particles = state.particles.filter(p => p.life > 0);
+
+    // Berry bushes slowly regrow
+    if (Math.random() < 0.002 * dt * 60) {
+      const x = Math.floor(Math.random() * MAP_W), y = Math.floor(Math.random() * MAP_H);
+      if (map[y][x] === 0 && rnd() < 0.5) {
+        // leave grass as-is; this is just a small chance for a new bush
+        map[y][x] = 5;
+        resources[y][x] = 2;
+      }
+    }
+
+    if (state.health <= 0) {
+      state.dead = true;
+      ovTitle.textContent = 'You died';
+      ovText.textContent = `You survived ${Math.floor(state.time)} seconds (${Math.floor(state.time / DAY_LENGTH) + 1} day${state.time >= DAY_LENGTH ? 's' : ''}).`;
+      overlay.style.display = 'flex';
+    }
+  }
+
+  function canWalk(x, y) {
+    const r = 8; // player collision radius
+    const corners = [[x - r, y - r], [x + r, y - r], [x - r, y + r], [x + r, y + r]];
+    for (const [cx, cy] of corners) {
+      const t = tileAt(cx, cy);
+      if (t === -1) return false;
+      if (t === 1 || t === 3 || t === 4 || t === 5) return false;
+    }
+    return true;
+  }
+
+  // ---------- Render ----------
+  const COLORS = {
+    0: '#4f8f3a', // grass
+    1: '#2a6fb0', // water
+    2: '#d8c27a', // sand
+  };
+
+  function render() {
+    const camX = state.px - W / 2;
+    const camY = state.py - H / 2;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+
+    const x0 = Math.max(0, Math.floor(camX / TILE));
+    const y0 = Math.max(0, Math.floor(camY / TILE));
+    const x1 = Math.min(MAP_W - 1, Math.floor((camX + W) / TILE));
+    const y1 = Math.min(MAP_H - 1, Math.floor((camY + H) / TILE));
+
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const t = map[y][x];
+        const sx = x * TILE - camX, sy = y * TILE - camY;
+        ctx.fillStyle = COLORS[t] || COLORS[0];
+        ctx.fillRect(sx, sy, TILE, TILE);
+        // subtle grid texture
+        if (t === 0 && ((x + y) % 3 === 0)) {
+          ctx.fillStyle = 'rgba(0,0,0,0.06)';
+          ctx.fillRect(sx + 4, sy + 4, 4, 4);
+        }
+        if (t === 3) {
+          ctx.fillStyle = '#5a3d1e';
+          ctx.fillRect(sx + 13, sy + 18, 6, 12);
+          ctx.fillStyle = '#2f7a2a';
+          ctx.beginPath();
+          ctx.arc(sx + 16, sy + 14, 11, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (t === 4) {
+          ctx.fillStyle = '#777';
+          ctx.beginPath();
+          ctx.arc(sx + 16, sy + 18, 10, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#999';
+          ctx.beginPath();
+          ctx.arc(sx + 13, sy + 14, 4, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (t === 5) {
+          ctx.fillStyle = '#2f6b2a';
+          ctx.beginPath();
+          ctx.arc(sx + 16, sy + 18, 9, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#c0223a';
+          for (const [bx, by] of [[11,14],[18,12],[15,21],[21,19]]) {
+            ctx.beginPath(); ctx.arc(sx + bx, sy + by, 2.5, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+      }
+    }
+
+    // Campfires
+    state.campfires.forEach(f => {
+      const sx = f.x - camX, sy = f.y - camY;
+      ctx.fillStyle = '#5a3d1e';
+      ctx.fillRect(sx - 8, sy + 2, 16, 4);
+      const flick = 4 + Math.sin(state.time * 12) * 2;
+      ctx.fillStyle = '#ff7a1a';
+      ctx.beginPath(); ctx.arc(sx, sy - 2, flick, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffd54a';
+      ctx.beginPath(); ctx.arc(sx, sy - 2, flick / 2, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Particles
+    state.particles.forEach(p => {
+      ctx.globalAlpha = Math.max(0, p.life * 2);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - camX, p.y - camY, 3, 3);
+    });
+    ctx.globalAlpha = 1;
+
+    // Player
+    const px = state.px - camX, py = state.py - camY;
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath(); ctx.ellipse(px, py + 9, 8, 3, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#e0b08a';
+    ctx.beginPath(); ctx.arc(px, py - 6, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#3553a8';
+    ctx.fillRect(px - 6, py, 12, 10);
+
+    // Night overlay
+    const phase = (state.time % DAY_LENGTH) / DAY_LENGTH;
+    let dark = 0;
+    if (phase > 0.6) dark = Math.min(0.7, (phase - 0.6) * 3.5);
+    if (dark > 0) {
+      ctx.fillStyle = `rgba(5,10,40,${dark})`;
+      ctx.fillRect(0, 0, W, H);
+      // campfire light holes
+      state.campfires.forEach(f => {
+        const sx = f.x - camX, sy = f.y - camY;
+        const g = ctx.createRadialGradient(sx, sy, 10, sx, sy, 110);
+        g.addColorStop(0, 'rgba(255,170,60,0.35)');
+        g.addColorStop(1, 'rgba(255,170,60,0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(sx - 110, sy - 110, 220, 220);
+      });
+    }
+
+    // HUD
+    const day = Math.floor(state.time / DAY_LENGTH) + 1;
+    hud.innerHTML =
+      `<b>Day ${day}</b> ${isNight() ? '(night)' : ''}<br>` +
+      `Health: ${Math.ceil(state.health)}<br>` +
+      `Hunger: ${Math.ceil(state.hunger)}<br>` +
+      `Thirst: ${Math.ceil(state.thirst)}<br>` +
+      `Wood: ${state.inv.wood} &nbsp; Stone: ${state.inv.stone} &nbsp; Berries: ${state.inv.berries}` +
+      (state.msgTime > 0 ? `<br><i>${state.msg}</i>` : '');
+  }
+
+  // ---------- Loop ----------
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  resetState();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
