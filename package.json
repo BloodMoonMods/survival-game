@@ -1,0 +1,20 @@
+{
+  "name": "last-rot",
+  "version": "1.0.0",
+  "description": "Last Rot: a 3D survival game built with Electron and Three.js",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0"
+  },
+  "private": true
+}

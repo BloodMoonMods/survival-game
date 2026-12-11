@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Last Rot</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0f22;
+      font-family: "Segoe UI", system-ui, sans-serif; color: #f2f2f2; user-select: none; }
+    #app canvas { display: block; }
+    .hidden { display: none !important; }
+
+    /* Overlays */
+    .overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: rgba(5, 8, 18, 0.72); z-index: 10; }
+    .panel { background: rgba(20, 24, 36, 0.95); border: 1px solid #3b4358; border-radius: 10px;
+      padding: 28px 34px; min-width: 300px; text-align: center; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+    h1 { margin: 0 0 6px; font-size: 56px; letter-spacing: 6px; color: #b7d36b; text-shadow: 0 3px 0 #2a3516; }
+    .subtitle { margin: 0 0 24px; color: #9aa3b8; font-size: 14px; letter-spacing: 1px; }
+    h2 { margin: 0 0 18px; font-size: 26px; }
+    button { display: block; width: 100%; margin: 8px 0; padding: 11px 14px; font-size: 15px;
+      background: #2c3550; color: #f2f2f2; border: 1px solid #4a5678; border-radius: 6px; cursor: pointer; }
+    button:hover:not(:disabled) { background: #3a4669; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .recipe { display: flex; justify-content: space-between; align-items: center; text-align: left; }
+    .recipe small { color: #9aa3b8; display: block; font-weight: normal; }
+
+    /* HUD */
+    #hud { position: fixed; inset: 0; pointer-events: none; z-index: 5; }
+    #crosshair { position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px;
+      background: #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgba(0,0,0,.6); }
+    #bars { position: absolute; left: 20px; bottom: 20px; width: 260px; }
+    .bar { margin-bottom: 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 1px; }
+    .bar .track { height: 12px; background: rgba(0,0,0,.55); border-radius: 6px; overflow: hidden; margin-top: 3px; }
+    .bar .fill { height: 100%; width: 100%; transition: width .2s; }
+    #fill-health { background: #d9423a; }
+    #fill-hunger { background: #d9a03a; }
+    #fill-thirst { background: #3a9ad9; }
+    #inv { position: absolute; right: 20px; top: 20px; text-align: right; font-size: 15px;
+      text-shadow: 0 1px 3px #000; line-height: 1.6; }
+    #clock { position: absolute; left: 20px; top: 16px; font-size: 15px; text-shadow: 0 1px 3px #000; }
+    #hotbar { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; }
+    .slot { width: 96px; padding: 8px 0; text-align: center; background: rgba(0,0,0,.55);
+      border: 2px solid #3b4358; border-radius: 6px; font-size: 13px; }
+    .slot.active { border-color: #b7d36b; }
+    .slot.locked { opacity: 0.35; }
+    #msg { position: absolute; left: 50%; top: 30%; transform: translateX(-50%); font-size: 18px;
+      text-shadow: 0 2px 4px #000; transition: opacity .4s; }
+    #flash { position: fixed; inset: 0; background: radial-gradient(transparent 55%, rgba(200,0,0,.55));
+      opacity: 0; pointer-events: none; z-index: 4; transition: opacity .3s; }
+    #hint { position: absolute; right: 20px; bottom: 20px; font-size: 12px; color: #cfd6e6;
+      text-align: right; text-shadow: 0 1px 3px #000; line-height: 1.6; }
+  </style>
+  <script type="importmap">
+    { "imports": { "three": "./node_modules/three/build/three.module.js" } }
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+
+  <!-- HUD -->
+  <div id="hud" class="hidden">
+    <div id="crosshair"></div>
+    <div id="clock">Day 1</div>
+    <div id="inv"></div>
+    <div id="bars">
+      <div class="bar">Health <div class="track"><div id="fill-health" class="fill"></div></div></div>
+      <div class="bar">Hunger <div class="track"><div id="fill-hunger" class="fill"></div></div></div>
+      <div class="bar">Thirst <div class="track"><div id="fill-thirst" class="fill"></div></div></div>
+    </div>
+    <div id="hotbar">
+      <div class="slot" data-slot="0">1 · Hands</div>
+      <div class="slot locked" data-slot="1">2 · Axe</div>
+      <div class="slot locked" data-slot="2">3 · Pickaxe</div>
+    </div>
+    <div id="hint">WASD move · Shift sprint · Space jump<br>Click attack · Right-click place fire<br>F eat/drink · E craft · 1-3 tools · Esc pause</div>
+    <div id="msg"></div>
+  </div>
+  <div id="flash"></div>
+
+  <!-- Main menu -->
+  <div id="menu" class="overlay">
+    <div class="panel">
+      <h1>LAST ROT</h1>
+      <p class="subtitle">Survive the nights. Gather. Build. Endure.</p>
+      <button id="btn-new">New Game</button>
+      <button id="btn-continue">Continue</button>
+      <button id="btn-quit">Quit</button>
+    </div>
+  </div>
+
+  <!-- Pause -->
+  <div id="pause" class="overlay hidden">
+    <div class="panel">
+      <h2>Paused</h2>
+      <button id="btn-resume">Resume</button>
+      <button id="btn-save-menu">Save &amp; Return to Menu</button>
+      <button id="btn-quit2">Quit</button>
+    </div>
+  </div>
+
+  <!-- Crafting -->
+  <div id="craft" class="overlay hidden">
+    <div class="panel">
+      <h2>Crafting</h2>
+      <div id="recipes"></div>
+      <button id="btn-craft-close">Close (E)</button>
+    </div>
+  </div>
+
+  <!-- Death -->
+  <div id="dead" class="overlay hidden">
+    <div class="panel">
+      <h2>You didn't last the night.</h2>
+      <button id="btn-respawn">Wake up at camp</button>
+    </div>
+  </div>
+
+  <script type="module" src="./game.js"></script>
+</body>
+</html>
